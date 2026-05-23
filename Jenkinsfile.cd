@@ -1,0 +1,90 @@
+/**
+ * Jenkinsfile.cd — SkyRoute CD pipeline
+ *
+ * Triggered by Octopus after a PR is merged to develop.
+ * Deploys UI to LocalStack S3 and API to LocalStack Lambda.
+ *
+ * Parameters:
+ *   COMMIT_SHA   — the merge commit SHA (for traceability)
+ *   PR_NUMBER    — the merged PR number
+ *   JIRA_KEY     — the Jira ticket that triggered this deploy
+ */
+
+pipeline {
+  agent any
+
+  parameters {
+    string(name: 'COMMIT_SHA', defaultValue: '', description: 'Merge commit SHA')
+    string(name: 'PR_NUMBER',  defaultValue: '', description: 'Merged PR number')
+    string(name: 'JIRA_KEY',   defaultValue: '', description: 'Jira ticket key')
+  }
+
+  environment {
+    LOCALSTACK_ENDPOINT = 'http://localhost:4566'
+    AWS_DEFAULT_REGION  = 'us-east-1'
+    AWS_ACCESS_KEY_ID   = 'test'
+    AWS_SECRET_ACCESS_KEY = 'test'
+    DEPLOY_VERSION      = "${params.COMMIT_SHA ?: env.BUILD_NUMBER}"
+    NODE_ENV            = 'production'
+  }
+
+  stages {
+    stage('Checkout') {
+      steps {
+        checkout scm
+        echo "Deploying commit: ${env.DEPLOY_VERSION}"
+        echo "PR: #${params.PR_NUMBER} | Jira: ${params.JIRA_KEY}"
+      }
+    }
+
+    stage('Install') {
+      steps {
+        sh 'npm ci --prefer-offline'
+      }
+    }
+
+    stage('Deploy to LocalStack') {
+      steps {
+        script {
+          def output = sh(
+            script: 'node infrastructure/deploy.js 2>/dev/null | tail -1',
+            returnStdout: true
+          ).trim()
+
+          def result = readJSON(text: output)
+          env.UI_URL  = result.uiUrl
+          env.API_URL = result.apiUrl
+
+          echo "UI deployed:  ${env.UI_URL}"
+          echo "API deployed: ${env.API_URL}"
+        }
+      }
+    }
+
+    stage('Smoke Test') {
+      steps {
+        script {
+          // Hit the Lambda health endpoint to confirm deployment succeeded
+          def status = sh(
+            script: "curl -s -o /dev/null -w '%{http_code}' ${env.API_URL}/health",
+            returnStdout: true
+          ).trim()
+
+          if (status != '200') {
+            error("Smoke test failed — health endpoint returned HTTP ${status}")
+          }
+          echo "Smoke test passed (HTTP ${status})"
+        }
+      }
+    }
+  }
+
+  post {
+    success {
+      echo "Deployment complete. UI: ${env.UI_URL}  API: ${env.API_URL}"
+    }
+    failure {
+      echo "Deployment failed. Check LocalStack logs: docker logs octopus-localstack"
+    }
+  }
+}
